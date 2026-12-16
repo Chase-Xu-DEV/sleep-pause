@@ -1,0 +1,22 @@
+# Gradle / Kotlin
+.gradle/
+build/
+**/build/
+.kotlin/
+
+# Local configuration and secrets
+local.properties
+keystore.properties
+*.jks
+*.keystore
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+captures/
+*.apk
+*.aab
+
+# Logs
+*.log
