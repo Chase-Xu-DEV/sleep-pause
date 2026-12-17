@@ -1,12 +1,22 @@
-# 原始 APK 与源码重建记录
+# 项目来源、原始文件与修改记录
 
-本仓库的第一版源码并非来自原始工程目录，而是在只有 APK 的情况下恢复和重写的。记录这些信息是为了方便溯源、核对和后续维护。
+## 当前基线
 
-## 原始文件
+2026-12-17 收到作者提供的原始 Android Studio 工程：
+
+- 作者提供的源码工程目录：`SleepPause/`
+- 源码压缩包：`SleepPause-源码.zip`（76,165 字节，由作者于 2026-12-17 提供）
+  - SHA-256：`24140dff70b4121671214ecdf889f4577ab5ffc8744be5ac264021c28cee022e`
+- 源码包内 `SleepPause.apk` 的 SHA-256 与之前分析的 `base.apk.1` **完全一致**。
+
+当前仓库 `app/src/main/java` 以这份原始源码为基线，只做了少量明确记录在本文件中的修复与加固。
+此前（2026-12-16）根据 APK 反编译重建的等价实现已被替换。
+
+## 原始 APK（同一工程的编译产物）
 
 | 项目 | 值 |
 | --- | --- |
-| 文件名 | `base.apk.1` |
+| 文件名 | `base.apk.1`（与源码包内的 `SleepPause.apk` 相同） |
 | 文件大小 | 9,520,573 字节 |
 | SHA-256 | `4508a9b83870329549e26195818e84fb21898040919e7059b8b33bef29e5d764` |
 | 应用名 | 睡眠定时 |
@@ -14,8 +24,6 @@
 | versionName / versionCode | 1.0 / 1 |
 | minSdk / targetSdk / compileSdk | 26 / 35 / 35 |
 | 构建类型 | Debug（清单 `android:debuggable="true"`） |
-| 原生库 | 仅 AndroidX graphics-path（Compose） |
-| 资产 | 无 `assets/` 目录 |
 | 网络权限 | 未申请 `INTERNET` |
 
 ### 签名信息
@@ -36,32 +44,51 @@
 - `com.sleeppause.app.receiver.BootReceiver`（开机/应用更新后重新排程）
 - 核心类：`AlarmScheduler`、`Notifier`、`PauseController`、`Prefs`
 
-## 恢复过程
+## 相对原始源码的修改
 
-1. `androguard` 解析清单、权限、组件和签名证书。
-2. JADX 1.5.7 将 dex 反编译为 Java；业务类约 80 个，主要逻辑集中在 `PauseController` 和 `MainScreenKt`。
-3. 根据 JADX 输出和 Kotlin 元数据重写为 Kotlin + Jetpack Compose，保留原包名、类职责、设置项和界面文案。
-4. 资源（应用名、启动图标、主题色）按原 APK 的资源值重建；通知图标改为应用自有矢量图。
-5. 应用业务类分散在 8 个 dex 中，未发现同一业务类在多个 dex 重复定义；这些 dex 分别承载第三方库、R 类、服务、核心类、接收器、UI、Activity 和 Kotlin 运行时。
+### 本次（2026-12-17）
 
-## 有意修改的行为
+| 文件 | 修改 |
+| --- | --- |
+| `ui/MainScreen.kt` | 增加 `timerEnd` 状态与 `SharedPreferences` 监听。原版在未运行时不会读取 `now`，点击开始后没有触发 Composable 重组，顶部倒计时保持旧状态。现在启动/取消、通知栏停止、到点清理和回到前台都会立即同步；同时用安全区 insets 包裹页面，电池按钮改为打开系统电池优化列表，“去授权”按钮始终可点，保活卡片改写为通用 Android 指引。 |
+| `core/Prefs.kt` | 新增 `endWall`、`setDeadline()`、`clearTimer()` 和变更监听注册/注销接口；`tryClaim` 保留同步 `commit()`。 |
+| `service/SleepTimerService.kt` | 启动时同时写入单调时钟和墙钟截止时间；清理时同时清空两者。 |
+| `receiver/PauseReceiver.kt` | 结束时同时清理 `endWall` 并取消闹钟。 |
+| `core/AlarmScheduler.kt`、`receiver/BootReceiver.kt` | 开机后按时钟重建单调时钟截止时间；必要时尝试拉起前台服务。 |
+| `util/Util.kt` | `formatDuration` 使用 `Locale.ROOT`；电池优化打开系统列表；精确闹钟入口加 API 31 判断。 |
+| `core/PauseController.kt` | 恢复音量仅在实际恢复成功时清空保存值。 |
+| `MainActivity.kt` | 深色系统栏样式，`onNewIntent` 调用 `setIntent`。 |
+| `core/Notifier.kt` | 使用应用自有通知图标（`ic_stat_*`）。 |
 
-这些修改是为了让“兜底静音”、重启恢复和界面可用性符合原界面的承诺。详见 [CHANGELOG.md](../CHANGELOG.md)。
+### 开源整理中的其他改动（保留）
 
-| 问题 | 原行为 | 当前行为 |
-| --- | --- | --- |
-| 快速路径不静音 | `PauseReceiver` 调用 `stopAll(..., thorough = false)`，但静音动作只在非最后一轮触发；一轮模式下永远不会静音 | 最后一轮若仍有声音，同样执行兜底静音 |
-| 智能模式条件反了（反编译视图） | JADX 显示 `smartMode || !screenOn || now >= deadline` 时执行 | 按 smali 核实后实现为：`smartMode && screenOn && now < deadline` 时等待，其余执行 |
-| 静音后状态残留 | `PauseReceiver` 在静音分支 break，未清 `endElapsed`，也未 `finish()` | 无论是否静音，都清理定时并结束广播 |
-| 重启后恢复不可靠 | 只保存 `elapsedRealtime` 截止时间，重启后时基重置 | 同时保存墙钟截止时间，开机后重建单调时钟截止时间 |
-| 通知使用权按钮不可点 | “去授权”按钮在未授权状态下被禁用 | 按钮始终可点，未授权时能进入系统设置 |
-| Edge-to-edge 内容贴边 | 滚动态根布局未处理系统栏 insets | 使用 `WindowInsets.safeDrawing` |
-| 恢复音量失败 | 即使异常也清空已保存音量 | 仅在恢复成功时清空 |
-| 点击开始后界面不刷新 | “现在时间”状态只在运行分支读取，启动后没有触发重组 | 增加 `timerEnd` 状态，并在启动/取消/回到前台时更新 |
-| 静音且已停止时仍显示失败 | `success = !stillPlaying && !muted` | `success = !stillPlaying`；是否静音由独立字段驱动恢复按钮 |
+- `app/build.gradle.kts`、`gradle/libs.versions.toml`：Release 开启 R8 与资源压缩；签名信息通过
+  `RELEASE_KEYSTORE_FILE` 等环境变量提供；Debug / Release 均不在仓库保存密钥。
+- `AndroidManifest.xml`：`allowBackup="false"`，移除竖屏锁定，精确闹钟 `<queries>`，自定义圆角图标。
+- 新增 `docs/`、README、PRIVACY、CONTRIBUTING、SECURITY、CHANGELOG、GitHub Actions 与模板。
+- 未使用原版默认的 Android 平台通知图标，改为 `res/drawable/ic_stat_*.xml`。
+
+## 关于此前反编译重建版的说明
+
+2026-12-16 曾根据 dex/JADX 输出重建过一版 Kotlin 代码。该版曾声称修复：
+
+- 快速模式（`thorough=false`）不触发静音兜底；
+- 智能模式判断条件取反；
+- 静音后未清理 `endElapsed` / 未结束广播。
+
+拿到真正的原始源码后核对发现，原源码的对应逻辑分别是：
+
+- `needMute = isLastRound && activeBefore && prefs.forceMute`，单轮模式下 `isLastRound` 即为 true，
+  到点快速路径本来就会静音；
+- `smartMode && isScreenOn && now < deadline` 才等待，条件本来就是正确的；
+- `PauseReceiver` 在 `finally` 中清理并 `finish()`。
+
+因此这些“修复”属于重建版自身的问题，不是原版缺陷。当前仓库已回到原版逻辑，不再保留这些错误描述。
+唯一未保留的重建版行为修正：报告中的 `success` 仍按原版 `!stillPlaying && !muted` 计算；
+静音兜底成功但播放未完全停止时，通知标题仍是“已尽力停止，声音可能还在”。
 
 ## 未包含的内容
 
-- 原始调试 APK 未提交到仓库（调试签名、可调试且已过期）。
-- 原始 dex、反编译生成的 Java 文件、JADX 输出和工具链均未提交；它们只保留在本地分析目录。
-- 没有把原 APK 中的 AndroidX 默认资源打包进来；只保留了应用实际使用的启动图标和主题色。
+- 原始调试 APK 未提交到仓库（调试签名、可调试标记，不适合发布）。
+- 原始的 `.gradle/`、`.kotlin/`、`app/build/` 构建缓存和 `local.properties` 未提交。
+- 反编译生成的 Java、JADX 输出与分析工具均未提交。

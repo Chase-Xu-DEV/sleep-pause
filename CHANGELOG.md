@@ -1,46 +1,35 @@
 # Changelog
 
-## 1.0.0 — 2026-12-16
+## 1.0.0 — 2026-12-17
 
-Initial public-release preparation.
+首次公开发布准备；以作者提供的原始 Android Studio 工程为源码基线。
 
 ### Added
-- Reconstructed, buildable Kotlin + Jetpack Compose source from the original APK.
-- README, privacy statement, contribution guide, issue templates and CI workflows.
-- Custom launcher and notification icons.
-- Unit tests for duration formatting.
+- README、隐私说明、贡献指南、安全说明、Issue/PR 模板与发布检查清单。
+- GitHub Actions：CI 运行单元测试、lint 并构建 Debug APK；推送 `v*` 标签时构建签名 Release。
+- 自定义通知图标与单元测试（时长格式化）。
+- 首页通用 Android 后台保活指引（替换原来的 OPPO / ColorOS 专用说明）。
 
 ### Fixed
-- **Quick-mode mute fallback**: the alarm receiver's one-round stop path never
-  muted the media stream, so "兜底静音" only worked on the thorough path. It now
-  mutes after the final failed attempt as well.
-- **Smart mode condition**: the decompiled condition was inverted; the service
-  now waits for the screen to turn off in smart mode, up to the configured
-  maximum wait, before stopping.
-- **Cleared timer state** after a muted run, and always finish the broadcast
-  `PendingResult`, so the UI does not show a finished timer as still running.
-- **Boot restore** now stores a wall-clock deadline in addition to the monotonic
-  deadline, so a timer can survive a reboot.
-- **Notification-listener button**: the "去授权" action is now tappable.
-- **Battery-optimization entry**: the button now opens the system battery
-  optimization list instead of a one-tap request that immediately exited because
-  the app does not declare the Play-restricted
-  `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` permission.
-- **Edge-to-edge content** now respects system-bar insets.
-- **Restore volume** keeps the saved volume when restoration throws, allowing a
-  retry.
-- **Report success** now reflects whether any media stream is still active, so a
-  muted-but-stopped run is no longer reported as a failure; the separate "muted"
-  flag still drives the restore action.
+- **顶部倒计时不立即同步**：`prefs.endElapsed` 不是 Compose 状态，点击开始后界面不会重组。
+  现在以 `timerEnd` 作为 Compose 状态，并监听 `SharedPreferences` 变化；点击开始/取消、
+  通知栏停止、到点清理、回到前台时，顶部倒计时状态都会及时刷新。
+- **后台保活指向厂商定制**：保活卡片改为通用 Android 步骤，覆盖电池优化、后台活动、
+  自启动、厂商省电限制和最近任务锁定，并注明不同系统的菜单差异。
+- **电池优化按钮无效**：原代码请求 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 但未声明该受限权限，
+  授权页会立即退出。现在直接打开系统电池优化列表（`ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`）。
+- **通知使用权按钮不可点**：未授权时“去授权”按钮原本被禁用；现在始终可点击。
+- **重启后恢复不准**：同时保存单调时钟和墙钟截止时间，开机后用墙钟重建截止时间，并尝试拉起服务。
+- **Edge-to-edge 内容贴边**：根布局使用 `WindowInsets.safeDrawing`，并固定深色系统栏样式。
+- **恢复音量失败时丢失原音量**：仅在系统调用成功后清除保存的媒体音量，允许重试。
+- **精确闹钟设置入口**：增加 API 31 判断和 `<queries>` 声明。
 
 ### Changed
-- Replaced the "Android Debug" build with a normal Gradle build; release builds
-  are minified and can be signed via environment variables.
-- Removed the `debuggable` flag and disabled backups.
-- Replaced platform notification icons with app-owned vector icons.
-- Generalised the in-app test hint from "微信小程序" to any audio/video source,
-  while keeping WeChat mini-programs as an example.
-- Removed the portrait-screen lock so the layout can rotate; added a monochrome
-  adaptive-icon layer for themed icons and a dedicated round icon reference.
-- Added an exact-alarm `<queries>` declaration and lint suppressions for the
-  intentional atomic `commit()` and the guarded API-31 exact-alarm intent.
+- 使用作者提供的原始源码替换此前从 APK 反编译重建的 app 代码；保留开源文档、CI 和发布配置。
+- Release 开启 R8 压缩混淆，可通过环境变量提供签名密钥；Debug / Release 均不依赖已提交的密钥。
+- 清单设置 `allowBackup="false"`，移除竖屏锁定；补充 monochrome 自适应图标层。
+- 测试提示从“微信小程序”泛化为常用音视频 App（仍以微信小程序为示例）。
+- **更正说明**：2026-12-16 的重建版 CHANGELOG 曾把“快速路径不静音”“智能模式条件写反”
+  “静音后未清理状态”列为已修复项；原始源码表明这些是反编译重建时引入的问题，原版逻辑本身正确。
+  切换回原始源码后已采用其正确逻辑；此前“`success` 忽略 `muted`”的改动也未保留，仍以原版
+  报告语义为准。

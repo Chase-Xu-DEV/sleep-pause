@@ -8,21 +8,30 @@ import android.os.Build
 import android.os.SystemClock
 import com.sleeppause.app.receiver.PauseReceiver
 
+/**
+ * 定时兜底：即便前台服务被系统回收，闹钟也能在指定时刻把进程拉起来执行暂停。
+ */
 object AlarmScheduler {
-    const val ACTION_PAUSE = "com.sleeppause.app.action.PAUSE"
+
     private const val REQ = 2001
+    const val ACTION_PAUSE = "com.sleeppause.app.action.PAUSE"
 
     fun schedule(context: Context, atElapsed: Long) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
         val pi = pendingIntent(context)
-        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            am.canScheduleExactAlarms()
         try {
             if (canExact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, atElapsed, pi)
+                am.setExactAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, atElapsed, pi
+                )
             } else {
-                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, atElapsed, pi)
+                am.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, atElapsed, pi
+                )
             }
-        } catch (_: SecurityException) {
+        } catch (e: SecurityException) {
             am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, atElapsed, pi)
         }
     }
@@ -33,11 +42,11 @@ object AlarmScheduler {
     }
 
     /**
-     * Re-arms the alarm after a reboot or an app update.
+     * 重启或应用更新后恢复定时。
      *
-     * @param afterBoot true for BOOT_COMPLETED. In that case the stored
-     * elapsedRealtime deadline is meaningless and is rebuilt from [Prefs.endWall].
-     * @return true when a timer is still active and an alarm was scheduled.
+     * @param afterBoot true 表示来自 BOOT_COMPLETED：elapsedRealtime 的时基已经重置，
+     *                  必须用墙钟截止时间重新推算；更新安装不会重置时基。
+     * @return true 表示任务仍有效并已重新排程
      */
     fun rescheduleAfterBoot(context: Context, prefs: Prefs, afterBoot: Boolean): Boolean {
         val wall = prefs.endWall
@@ -56,34 +65,26 @@ object AlarmScheduler {
         }
 
         if (storedElapsed > 0L && !afterBoot) {
-            // An update does not reset elapsedRealtime, so the old deadline is usable.
             scheduleAtEnd(context, prefs, storedElapsed)
             return true
         }
 
         if (storedElapsed > 0L) {
-            // Old data without a wall-clock deadline cannot be trusted after a reboot.
+            // 旧版本只保存了单调时钟截止时间，重启后无法可靠还原，直接清理。
             prefs.clearTimer()
         }
         return false
     }
 
     private fun scheduleAtEnd(context: Context, prefs: Prefs, end: Long) {
-        val at = if (prefs.smartMode) {
-            end + prefs.smartMaxWaitMin * 60_000L
-        } else {
-            end
-        }
+        val at = if (prefs.smartMode) end + prefs.smartMaxWaitMin * 60_000L else end
         schedule(context, at)
     }
 
-    private fun pendingIntent(context: Context): PendingIntent {
-        val intent = Intent(context, PauseReceiver::class.java).setAction(ACTION_PAUSE)
-        return PendingIntent.getBroadcast(
-            context,
-            REQ,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    private fun pendingIntent(context: Context): PendingIntent =
+        PendingIntent.getBroadcast(
+            context, REQ,
+            Intent(context, PauseReceiver::class.java).setAction(ACTION_PAUSE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-    }
 }

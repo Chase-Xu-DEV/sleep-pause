@@ -42,6 +42,9 @@
     <td align="center"><img src="docs/images/screenshot-report.png" width="240" alt="正常执行报告" /><br/><sub>到点执行报告</sub></td>
     <td align="center"><img src="docs/images/screenshot-fallback.png" width="240" alt="兜底静音报告" /><br/><sub>兜底静音报告</sub></td>
   </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/images/screenshot-keepalive.png" width="240" alt="通用后台保活提示" /><br/><sub>通用 Android 后台保活提示（展开）</sub></td>
+  </tr>
 </table>
 
 <sub>以上为 Android 15 模拟器上的真实运行画面（Debug 构建；界面与 Release 相同）。截图中四项权限均已授权，测试音频由 `stagefright` 播放，用于验证音频焦点与兜底静音。</sub>
@@ -59,7 +62,7 @@
 
 > **关于通知使用权**：这是 Android 中权限较大的授权。本应用只通过它读取「活动的媒体会话」并发送暂停指令，不读取、不上传通知内容。代码完全公开，可自行审阅 [`MediaNotificationListener.kt`](app/src/main/java/com/sleeppause/app/service/MediaNotificationListener.kt) 和 [`PauseController.kt`](app/src/main/java/com/sleeppause/app/core/PauseController.kt)。
 
-**电池优化**：点击「去设置」会打开系统的电池优化列表（不是一键授权对话框），找到「睡眠定时」并选择不优化。部分国内系统（ColorOS、MIUI/HyperOS 等）还会限制后台运行。首页内置了 OPPO / ColorOS 的保活设置指引；其他系统可以搜索“后台高耗电”“自启动”“关联启动”等设置项。
+**电池优化与后台保活**：点击「去设置」会打开系统的电池优化列表（不是一键授权对话框），找到「睡眠定时」并选择「不优化 / 无限制」。首页「后台保活提示」给出的是**通用 Android 步骤**：关闭电池优化、允许后台活动，按需开启“自启动 / 关联启动”，在系统管理工具中取消省电限制，并在最近任务里锁定本应用。原生 Android 通常完成前两步即可；不同厂商的菜单名称和路径不同，可在系统设置里搜索“电池优化”“自启动”“后台运行”。
 
 ## 安装
 
@@ -140,14 +143,16 @@ export RELEASE_KEY_PASSWORD='你的密钥密码'
 
 本仓库在 Android 15（API 35）模拟器上完成过以下验证：
 
-- `./gradlew testDebugUnitTest assembleDebug assembleRelease` 通过。
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease` 通过（lint 0 errors）。
+- **顶部倒计时同步**：点击「30 分」并点「开始」后立即抓取界面，顶部已显示“距离自动暂停还有 29:xx”和“取消定时”；不再需要其他操作触发刷新。前台运行时通过通知栏「停止定时」停掉任务，顶部也自动回到“当前没有定时任务”。
 - 1 分钟定时：到点执行、写入报告、清理定时状态并发出结果通知。
-- 通知使用权、通知、精确闹钟、电池优化四项权限的显示和跳转。
+- 通知使用权、通知、精确闹钟、电池优化四项权限的显示和跳转；点击「电池优化」会打开系统「App battery usage」列表。
+- 首页「后台保活提示」为通用 Android 步骤，在 Android 15 上可以展开查看并打开电池优化 / 应用详情页面。
 - 使用 `stagefright` 播放一段没有 MediaSession、不会响应音频焦点的测试音（因此只能走焦点抢占和兜底静音）：
   - 定时到点走 `PauseReceiver` 的快速路径（报告为“第 1 轮…6 秒”），检测到仍在播放后将媒体音量从 5 降到 0；
   - 同时出现“已尽力停止，声音可能还在”和“媒体音量已静音”通知；
   - 点击“恢复媒体音量”后音量回到 5。
-- “立即测试暂停”（完整两轮路径）同样触发兜底静音。
+- “立即测试暂停”（完整流程）同样触发兜底静音：两轮 12 秒后仍检测到声音，媒体音量 5 → 0，恢复后回到 5。
 - 智能模式：到点时屏幕亮着则等待，熄屏后在 30 秒轮询周期内执行。
 
 尚未在真实手机、微信小程序和国产 ROM 上验证；不同系统和播放器的媒体实现会影响结果。
@@ -170,14 +175,12 @@ export RELEASE_KEY_PASSWORD='你的密钥密码'
 - **智能模式最多等待 120 分钟**。如果到点后屏幕一直亮着，到达最长等待时间后仍会停止；这是有意设计，避免无限等待。智能模式在到点后以 30 秒为间隔检查屏幕状态，因此熄屏后最多可能再等约 30 秒才执行。
 - **微信小程序等场景需要先实测**。建议睡前先播放目标内容，点一次「立即测试暂停」，确认实际设备上能停下来再使用定时。
 
-## 项目来源与重建说明
+## 项目来源与源码说明
 
-这个仓库的第一版是在**只有 APK、没有原始工程源码**的情况下重建的：使用 JADX 恢复 Java 层逻辑，再按照原有的包名、类结构和界面文案重写成 Kotlin + Compose 工程。因此：
-
-- 当前代码**不是**最初那份 AI 生成工程的逐字原件，而是行为等价、可构建、可继续维护的重写版本。
-- 原 APK 是 `android:debuggable="true"` 的调试构建，使用 Android Debug 证书签名；它不适合作为正式发布包。
-- 重建过程中修正了若干原版问题（快速模式不触发兜底静音、静音后未清理定时状态、启动后恢复使用单调时钟等），完整列表见 [CHANGELOG.md](CHANGELOG.md)。
-- 原 APK 的 SHA-256 和清单摘要记录在 [docs/source-notes.md](docs/source-notes.md)，便于溯源。
+- 第一版仓库是在**只有 APK、没有原始工程源码**的情况下，根据 JADX 反编译结果重建的等价工程。
+- **2026-12-17** 作者提供了原始 Android Studio 工程源码；当前仓库的 app 代码已切换为**以这份原始源码为基线**，并在其上完成本次修复与开源整理。
+- 最初的原始 APK 是 `android:debuggable="true"` 的调试构建，使用 Android Debug 证书签名；它不适合作为正式发布包。正式版本请使用发布工作流构建和签名。
+- 相对原始源码做了哪些修改、以及原 APK / 源码包的可核验信息，见 [docs/source-notes.md](docs/source-notes.md) 和 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 贡献
 
@@ -200,8 +203,8 @@ exact-alarm and battery-optimization permissions for reliable execution. The app
 requests **no INTERNET permission** and stores settings locally.
 
 Requires Android 8.0+ (API 26), targets API 35. Build with JDK 17 and
-`./gradlew assembleDebug`. The source was reconstructed from an APK because the
-original project source was unavailable; see `CHANGELOG.md` for the fixes made
-during reconstruction.
+`./gradlew assembleDebug`. After an initial APK-only reconstruction, the app code
+is now based on the original Android Studio source provided by the author; see
+`CHANGELOG.md` and `docs/source-notes.md` for the fixes and provenance notes.
 
 </details>

@@ -8,30 +8,32 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import com.sleeppause.app.service.MediaNotificationListener
 import com.sleeppause.app.util.isNotificationListenerEnabled
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * Tries to stop whatever is currently playing.
+ * 停止当前所有媒体播放。
  *
- * Three mechanisms are attempted, from gentle to forceful:
- *  1. Pause active MediaSession controllers through the notification listener.
- *  2. Play silence while holding audio focus, asking other players to pause.
- *  3. If [Prefs.forceMute] is enabled and sound is still active, set the media
- *     stream volume to zero and remember the previous value for later restore.
+ * 三层手段（从温和到强硬）：
+ *  1. 通过媒体会话（需要「通知使用权」）直接对播放器发 pause，这是最精准的方式；
+ *  2. 抢占音频焦点：播放一段无声音频并持有焦点，系统会让其他播放器收到 AUDIOFOCUS_LOSS 而暂停，
+ *     对微信小程序这类没有媒体通知的播放同样有效；
+ *  3. 若以上都失败，把媒体音量降到 0（宁可没声音，也不能响一整夜）。
  */
 object PauseController {
+
     private const val FOCUS_HOLD_MS = 12_000L
     private const val QUICK_HOLD_MS = 6_000L
 
@@ -39,7 +41,7 @@ object PauseController {
         val timeText: String,
         val lines: List<String>,
         val success: Boolean,
-        val muted: Boolean,
+        val muted: Boolean
     ) {
         fun toText(): String = buildString {
             append(timeText)
@@ -48,108 +50,117 @@ object PauseController {
     }
 
     /**
-     * @param thorough true runs up to two focus-hold rounds (24 s total);
-     *                 false runs one 6 s round. Both paths can mute as a fallback.
+     * @param thorough true = 完整流程（两轮抢焦点，服务里用）；
+     *                 false = 快速流程（一轮，约 7 秒，闹钟广播里用，避免广播超时被系统打断）
      */
     suspend fun stopAll(
         context: Context,
         prefs: Prefs,
-        thorough: Boolean = true,
+        thorough: Boolean = true
     ): Report = withContext(Dispatchers.Main) {
         val app = context.applicationContext
         val audio = app.getSystemService(AudioManager::class.java)
-            ?: return@withContext Report(
-                timeText = nowText(),
-                lines = listOf("① 无法访问音频服务"),
-                success = false,
-                muted = false,
-            )
-
         val lines = mutableListOf<String>()
         var muted = false
-        var stillPlaying = true
 
+        // ① 通过媒体会话直接暂停
         val paused = pauseActiveSessions(app)
         lines += if (paused.isEmpty()) {
             "① 媒体会话：没有可直接控制的播放会话"
         } else {
-            "① 已通过媒体会话暂停：${paused.joinToString("、")}"
+            "① 已通过媒体会话暂停：" + paused.joinToString("、")
         }
 
+        // ② 抢占音频焦点
         val rounds = if (thorough) 2 else 1
         val holdMs = if (thorough) FOCUS_HOLD_MS else QUICK_HOLD_MS
-        var round = 1
-        while (round <= rounds) {
-            val activeBefore = audio.isMusicActive
+        var stillPlaying = true
+        for (round in 1..rounds) {
             val isLastRound = round == rounds
+            val activeBefore = audio.isMusicActive
+            val needMute = isLastRound && activeBefore && prefs.forceMute
 
-            // During non-final rounds, mute early only when playback was already
-            // active before we asked for focus. The final attempt mutes after the
-            // hold, if the app still reports active playback.
-            var needMute = false
-            val muteAction: (suspend () -> Unit)? =
-                if (!isLastRound && activeBefore && prefs.forceMute) {
-                    needMute = true
-                    { muteMedia(audio, prefs) }
-                } else {
-                    null
+            val muteAction: (suspend () -> Unit)? = if (needMute) {
+                {
+                    // 此刻本应用是「活跃播放器」，Android 12+ 才允许在后台调节音量
+                    val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    if (prefs.mutedOriginalVolume < 0) prefs.mutedOriginalVolume = current
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
                 }
+            } else {
+                null
+            }
+            occupyAudioOutput(app, holdMs, onActive = muteAction)
 
-            occupyAudioOutput(app, holdMs, muteAction)
             delay(700)
-
             stillPlaying = audio.isMusicActive
             if (needMute) muted = true
-
-            var resultText = when {
+            lines += "② 第 $round 轮：抢占音频焦点 ${holdMs / 1000} 秒 → " + when {
                 needMute -> "仍未停下，已把媒体音量降到 0"
                 stillPlaying -> "检测到仍有声音"
                 else -> "已无声音"
             }
-
-            // Crucially, this also covers the quick one-round path used by the
-            // alarm receiver. Without it, the advertised mute fallback would
-            // never run for a normal timer expiry.
-            if (isLastRound && stillPlaying && prefs.forceMute) {
-                muteMedia(audio, prefs)
-                muted = true
-                resultText = "仍未停下，已把媒体音量降到 0"
-            }
-
-            lines += "② 第 $round 轮：抢占音频焦点 ${holdMs / 1000} 秒 → $resultText"
-
-            if (!stillPlaying || round == rounds) break
-            round++
+            if (!stillPlaying) break
         }
 
-        lines += when {
-            muted -> "③ 已静音兜底：早上打开本应用点「恢复媒体音量」即可还原"
-            stillPlaying -> "③ 无法确认是否停止（兜底静音已关闭）"
-            else -> "③ 确认已停止播放"
+        // ③ 结果
+        when {
+            muted -> lines += "③ 已静音兜底：早上打开本应用点「恢复媒体音量」即可还原"
+            !stillPlaying -> lines += "③ 确认已停止播放"
+            else -> lines += "③ 无法确认是否停止（兜底静音已关闭）"
         }
 
-        Report(
-            timeText = nowText(),
-            lines = lines,
-            // "success" means no active media stream remains. Muting is tracked
-            // separately because it still requires a manual volume restore.
-            success = !stillPlaying,
-            muted = muted,
-        )
+        Report(nowText(), lines, !stillPlaying && !muted, muted)
     }
 
+    /** 对所有正在播放的媒体会话发送暂停指令，返回被暂停的应用名 */
+    private fun pauseActiveSessions(context: Context): List<String> {
+        if (!isNotificationListenerEnabled(context)) return emptyList()
+        val msm = context.getSystemService(MediaSessionManager::class.java) ?: return emptyList()
+        val controllers: List<MediaController> = try {
+            msm.getActiveSessions(ComponentName(context, MediaNotificationListener::class.java))
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val names = mutableListOf<String>()
+        for (controller in controllers) {
+            if (controller.packageName == context.packageName) continue
+            val state = controller.playbackState?.state ?: PlaybackState.STATE_NONE
+            val active = state in setOf(
+                PlaybackState.STATE_PLAYING,
+                PlaybackState.STATE_BUFFERING,
+                PlaybackState.STATE_CONNECTING,
+                PlaybackState.STATE_FAST_FORWARDING,
+                PlaybackState.STATE_REWINDING,
+                PlaybackState.STATE_SKIPPING_TO_NEXT,
+                PlaybackState.STATE_SKIPPING_TO_PREVIOUS
+            )
+            if (active) {
+                runCatching { controller.transportControls.pause() }
+                names += appLabel(context, controller.packageName)
+            }
+        }
+        return names
+    }
+
+    /**
+     * 播放一段无声音频并持有音频焦点 [holdMs] 毫秒。
+     * 在此期间本应用是「活跃播放器」，因此也允许在后台调节音量。
+     */
     private suspend fun occupyAudioOutput(
         context: Context,
         holdMs: Long,
-        onActive: (suspend () -> Unit)?,
+        onActive: (suspend () -> Unit)? = null
     ) {
         val audio = context.getSystemService(AudioManager::class.java) ?: return
-        val attributes = mediaAttributes()
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attributes)
+            .setAudioAttributes(attrs)
             .setOnAudioFocusChangeListener { }
             .build()
-
         runCatching { audio.requestAudioFocus(request) }
 
         val track = createSilentTrack()
@@ -178,88 +189,41 @@ object PauseController {
         }
     }
 
-    private fun mediaAttributes(): AudioAttributes =
-        AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-
     private fun createSilentTrack(): AudioTrack {
-        val minBuffer = maxOf(
-            AudioTrack.getMinBufferSize(
-                44_100,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            ),
-            4096,
-        )
+        val sampleRate = 44100
+        val minBuffer = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
         val format = AudioFormat.Builder()
-            .setSampleRate(44_100)
+            .setSampleRate(sampleRate)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
         return AudioTrack.Builder()
-            .setAudioAttributes(mediaAttributes())
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
             .setAudioFormat(format)
             .setBufferSizeInBytes(minBuffer)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
     }
 
-    private fun pauseActiveSessions(context: Context): List<String> {
-        if (!isNotificationListenerEnabled(context)) return emptyList()
-        val manager = context.getSystemService(MediaSessionManager::class.java)
-            ?: return emptyList()
-        val sessions = try {
-            manager.getActiveSessions(
-                ComponentName(context, MediaNotificationListener::class.java),
-            )
-        } catch (_: Exception) {
-            return emptyList()
-        }
-
-        val activeStates = setOf(
-            PlaybackState.STATE_PLAYING,
-            PlaybackState.STATE_CONNECTING,
-            PlaybackState.STATE_SKIPPING_TO_NEXT,
-            PlaybackState.STATE_BUFFERING,
-            PlaybackState.STATE_ERROR,
-            PlaybackState.STATE_FAST_FORWARDING,
-            PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM,
-        )
-
-        val names = mutableListOf<String>()
-        for (controller in sessions) {
-            if (controller.packageName == context.packageName) continue
-            val state = controller.playbackState?.state ?: PlaybackState.STATE_NONE
-            if (state !in activeStates) continue
-            runCatching { controller.transportControls.pause() }
-            names += appLabel(context, controller.packageName)
-        }
-        return names
-    }
-
-    private fun muteMedia(audio: AudioManager, prefs: Prefs) {
-        val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-        if (prefs.mutedOriginalVolume < 0) {
-            prefs.mutedOriginalVolume = current
-        }
-        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) }
-    }
-
-    /**
-     * Restores the media volume saved by [muteMedia].
-     *
-     * @return true when a volume was restored.
-     */
+    /** 恢复被兜底静音掉的媒体音量，返回是否确实恢复了 */
     fun restoreVolume(context: Context, prefs: Prefs): Boolean {
         val saved = prefs.mutedOriginalVolume
         if (saved < 0) return false
         val audio = context.getSystemService(AudioManager::class.java) ?: return false
         val restored = runCatching {
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, saved, AudioManager.FLAG_SHOW_UI)
+            audio.setStreamVolume(
+                AudioManager.STREAM_MUSIC, saved, AudioManager.FLAG_SHOW_UI
+            )
         }.isSuccess
-
         if (restored) {
             prefs.mutedOriginalVolume = -1
             Notifier.cancel(context, Notifier.ID_MUTED)
@@ -269,13 +233,13 @@ object PauseController {
 
     fun isMuted(prefs: Prefs): Boolean = prefs.mutedOriginalVolume >= 0
 
-    private fun appLabel(context: Context, packageName: String): String = try {
-        val info = context.packageManager.getApplicationInfo(packageName, 0)
+    private fun appLabel(context: Context, pkg: String): String = try {
+        val info = context.packageManager.getApplicationInfo(pkg, 0)
         context.packageManager.getApplicationLabel(info).toString()
-    } catch (_: PackageManager.NameNotFoundException) {
-        packageName
+    } catch (e: PackageManager.NameNotFoundException) {
+        pkg
     }
 
-    internal fun nowText(): String =
+    private fun nowText(): String =
         SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
 }
