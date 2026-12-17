@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Chase-Xu-DEV/sleep-pause/actions/workflows/android.yml"><img alt="Android CI" src="https://github.com/Chase-Xu-DEV/sleep-pause/actions/workflows/android.yml/badge.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" />
   <img alt="Language" src="https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg" />
